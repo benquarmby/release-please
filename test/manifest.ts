@@ -13,7 +13,8 @@
 // limitations under the License.
 
 import {describe, it, beforeEach, afterEach} from 'mocha';
-import {Manifest} from '../src/manifest';
+import {Manifest, ManifestOptions} from '../src/manifest';
+import {GitHubFileContents} from '@google-automations/git-file-utils';
 import {GitHub, ReleaseOptions} from '../src/github';
 import * as githubModule from '../src/github';
 import * as sinon from 'sinon';
@@ -946,6 +947,166 @@ describe('Manifest', () => {
       expect(manifest.repositoryConfig['.'].draftPullRequest).to.be.true;
       expect(manifest.repositoryConfig['node-packages'].draftPullRequest).to.be
         .false;
+    });
+
+    describe('with a config overrides file', () => {
+      const OVERRIDES_FILE = 'release-please-config-overrides.json';
+
+      function stubFiles(baseFixture: string, overrides?: GitHubFileContents) {
+        const stub = sandbox.stub(github, 'getFileContentsOnBranch');
+        stub
+          .withArgs('release-please-config.json', 'main')
+          .resolves(buildGitHubFileContent(fixturesPath, baseFixture))
+          .withArgs('.release-please-manifest.json', 'main')
+          .resolves(
+            buildGitHubFileContent(
+              fixturesPath,
+              'manifest/versions/versions.json'
+            )
+          );
+        if (overrides) {
+          stub.withArgs(OVERRIDES_FILE, 'main').resolves(overrides);
+        }
+        return stub;
+      }
+      function loadWithOverrides(
+        options: ManifestOptions = {}
+      ): Promise<Manifest> {
+        return Manifest.fromManifest(
+          github,
+          github.repository.defaultBranch,
+          undefined,
+          undefined,
+          options,
+          undefined,
+          undefined,
+          OVERRIDES_FILE
+        );
+      }
+
+      it('should replace top-level keys, which act as package defaults', async () => {
+        stubFiles(
+          'manifest/config/versioning.json',
+          buildGitHubFileContent(
+            fixturesPath,
+            'manifest/config-overrides/prerelease.json'
+          )
+        );
+        const manifest = await loadWithOverrides();
+        expect(manifest.repositoryConfig['.'].versioning).to.eql('prerelease');
+        expect(manifest.repositoryConfig['.'].prereleaseType).to.eql('beta');
+        // a value the package sets for itself still wins
+        expect(
+          manifest.repositoryConfig['packages/bot-config-utils'].versioning
+        ).to.eql('default');
+        expect(
+          manifest.repositoryConfig['packages/bot-config-utils'].prereleaseType
+        ).to.eql('beta');
+      });
+      it('should merge package entries by path and add new ones', async () => {
+        stubFiles(
+          'manifest/config/versioning.json',
+          buildGitHubFileContent(
+            fixturesPath,
+            'manifest/config-overrides/packages.json'
+          )
+        );
+        const manifest = await loadWithOverrides();
+        const pkg = manifest.repositoryConfig['packages/bot-config-utils'];
+        expect(pkg.versioning).to.eql('prerelease');
+        // keys the overrides do not mention are kept
+        expect(pkg.component).to.eql('bot-config-utils');
+        // other packages are untouched
+        expect(manifest.repositoryConfig['.'].versioning).to.eql(
+          'always-bump-patch'
+        );
+        // a path that is not in the config file is added
+        expect(Object.keys(manifest.repositoryConfig)).to.eql([
+          '.',
+          'packages/bot-config-utils',
+          'packages/new',
+        ]);
+        expect(manifest.repositoryConfig['packages/new'].component).to.eql(
+          'new'
+        );
+        expect(manifest.repositoryConfig['packages/new'].releaseType).to.eql(
+          'simple'
+        );
+      });
+      it('should replace arrays rather than concatenate them', async () => {
+        stubFiles(
+          'manifest/config/plugins.json',
+          buildGitHubFileContent(
+            fixturesPath,
+            'manifest/config-overrides/plugins.json'
+          )
+        );
+        const manifest = await loadWithOverrides();
+        expect(manifest.plugins).lengthOf(1);
+        expect(manifest.plugins[0]).instanceOf(CargoWorkspace);
+      });
+      it('should apply alongside other manifest option overrides', async () => {
+        stubFiles(
+          'manifest/config/versioning.json',
+          buildGitHubFileContent(
+            fixturesPath,
+            'manifest/config-overrides/prerelease.json'
+          )
+        );
+        const manifest = await loadWithOverrides({
+          signoff: 'Alice <alice@example.com>',
+        });
+        expect(manifest['signoffUser']).to.eql('Alice <alice@example.com>');
+        expect(manifest.repositoryConfig['.'].versioning).to.eql('prerelease');
+      });
+      it('should not read the overrides file when none is given', async () => {
+        const stub = stubFiles('manifest/config/versioning.json');
+        const manifest = await Manifest.fromManifest(
+          github,
+          github.repository.defaultBranch
+        );
+        expect(manifest.repositoryConfig['.'].versioning).to.eql(
+          'always-bump-patch'
+        );
+        sinon.assert.neverCalledWith(stub, OVERRIDES_FILE, 'main');
+      });
+      it('should throw a configuration error for a missing overrides file', async () => {
+        stubFiles('manifest/config/versioning.json')
+          .withArgs(OVERRIDES_FILE, 'main')
+          .rejects(new FileNotFoundError(OVERRIDES_FILE));
+        await assert.rejects(
+          loadWithOverrides(),
+          e =>
+            e instanceof ConfigurationError &&
+            e.message.includes('Missing') &&
+            e.message.includes(OVERRIDES_FILE)
+        );
+      });
+      it('should throw a configuration error for a malformed overrides file', async () => {
+        stubFiles(
+          'manifest/config/versioning.json',
+          buildGitHubFileRaw('{"malformed json"')
+        );
+        await assert.rejects(
+          loadWithOverrides(),
+          e =>
+            e instanceof ConfigurationError &&
+            e.message.includes('parse') &&
+            e.message.includes(OVERRIDES_FILE)
+        );
+      });
+      it('should throw a configuration error if the overrides are not an object', async () => {
+        stubFiles(
+          'manifest/config/versioning.json',
+          buildGitHubFileRaw('["versioning"]')
+        );
+        await assert.rejects(
+          loadWithOverrides(),
+          e =>
+            e instanceof ConfigurationError &&
+            e.message.includes('must be a JSON object')
+        );
+      });
     });
   });
 

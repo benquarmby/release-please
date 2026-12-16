@@ -433,6 +433,14 @@ export class Manifest {
    * @param {string} configFile Optional. The path to the manifest config file
    * @param {string} manifestFile Optional. The path to the manifest versions file
    * @param {string} path The single path to check. Optional
+   * @param {string} releaseAs Optional. Override release-as for every package
+   *   and use the given version
+   * @param {string} configOverridesFile Optional. The path to a JSON file, on
+   *   the same branch, in the shape of the manifest config file. Its values
+   *   are merged over the manifest config file before it is interpreted.
+   *   Top-level keys replace those in the config file. Entries under
+   *   `packages` are merged by path, one level deep, and a path that is not
+   *   in the config file is added. Arrays are replaced, not concatenated.
    * @returns {Manifest}
    */
   static async fromManifest(
@@ -442,13 +450,21 @@ export class Manifest {
     manifestFile: string = DEFAULT_RELEASE_PLEASE_MANIFEST,
     manifestOptionOverrides: ManifestOptions = {},
     path?: string,
-    releaseAs?: string
+    releaseAs?: string,
+    configOverridesFile?: string
   ): Promise<Manifest> {
     const [
       {config: repositoryConfig, options: manifestOptions},
       releasedVersions,
     ] = await Promise.all([
-      parseConfig(github, configFile, targetBranch, path, releaseAs),
+      parseConfig(
+        github,
+        configFile,
+        targetBranch,
+        path,
+        releaseAs,
+        configOverridesFile
+      ),
       parseReleasedVersions(github, manifestFile, targetBranch),
     ]);
     return new Manifest(
@@ -1447,15 +1463,38 @@ function extractReleaserConfig(
  * @param {string} branch Branch to fetch the config file from
  * @param {string} onlyPath Optional. Use only the given package
  * @param {string} releaseAs Optional. Override release-as and use the given version
+ * @param {string} configOverridesFile Optional. Path in the repository to a
+ *   file whose values are merged over the manifest config
  */
 async function parseConfig(
   github: Scm,
   configFile: string,
   branch: string,
   onlyPath?: string,
-  releaseAs?: string
+  releaseAs?: string,
+  configOverridesFile?: string
 ): Promise<{config: RepositoryConfig; options: ManifestOptions}> {
-  const config = await fetchManifestConfig(github, configFile, branch);
+  let config = await fetchManifestConfig(github, configFile, branch);
+  if (configOverridesFile) {
+    const overrides = await fetchManifestConfig<Partial<ManifestConfig>>(
+      github,
+      configOverridesFile,
+      branch,
+      'manifest config overrides'
+    );
+    if (
+      typeof overrides !== 'object' ||
+      overrides === null ||
+      Array.isArray(overrides)
+    ) {
+      throw new ConfigurationError(
+        `Manifest config overrides must be a JSON object: ${configOverridesFile}`,
+        'base',
+        `${github.repository.owner}/${github.repository.repo}`
+      );
+    }
+    config = applyConfigOverrides(config, overrides);
+  }
   const defaultConfig = extractReleaserConfig(config);
   const repositoryConfig: RepositoryConfig = {};
   for (const path in config.packages) {
@@ -1494,31 +1533,55 @@ async function parseConfig(
 }
 
 /**
+ * Helper to merge overrides over a parsed manifest config. Top-level keys
+ * replace those in the config. `packages` entries are merged by path, one
+ * level deep; paths not in the config are added. Arrays are replaced whole.
+ * Inputs are not mutated.
+ *
+ * @param {ManifestConfig} config The parsed manifest config
+ * @param {Partial<ManifestConfig>} overrides Values to merge over the config
+ * @returns {ManifestConfig}
+ */
+function applyConfigOverrides(
+  config: ManifestConfig,
+  overrides: Partial<ManifestConfig>
+): ManifestConfig {
+  const {packages: packageOverrides, ...topLevelOverrides} = overrides;
+  const packages = {...config.packages};
+  for (const path in packageOverrides) {
+    packages[path] = {...packages[path], ...packageOverrides[path]};
+  }
+  return {...config, ...topLevelOverrides, packages};
+}
+
+/**
  * Helper to fetch manifest config
  *
  * @param {GitHub} github
  * @param {string} configFile
  * @param {string} branch
+ * @param {string} description Optional. What the file is, for error messages
  * @returns {ManifestConfig}
- * @throws {ConfigurationError} if missing the manifest config file
+ * @throws {ConfigurationError} if the file is missing or is not valid JSON
  */
-async function fetchManifestConfig(
+async function fetchManifestConfig<T = ManifestConfig>(
   github: Scm,
   configFile: string,
-  branch: string
-): Promise<ManifestConfig> {
+  branch: string,
+  description = 'manifest config'
+): Promise<T> {
   try {
-    return await github.getFileJson<ManifestConfig>(configFile, branch);
+    return await github.getFileJson<T>(configFile, branch);
   } catch (e) {
     if (e instanceof FileNotFoundError) {
       throw new ConfigurationError(
-        `Missing required manifest config: ${configFile}`,
+        `Missing required ${description}: ${configFile}`,
         'base',
         `${github.repository.owner}/${github.repository.repo}`
       );
     } else if (e instanceof SyntaxError) {
       throw new ConfigurationError(
-        `Failed to parse manifest config JSON: ${configFile}\n${e.message}`,
+        `Failed to parse ${description} JSON: ${configFile}\n${e.message}`,
         'base',
         `${github.repository.owner}/${github.repository.repo}`
       );

@@ -1,0 +1,10 @@
+{
+  "packages": {
+    "packages/bot-config-utils": {
+      "versioning": "prerelease"
+    },
+    "packages/new": {
+      "component": "new"
+    }
+  }
+}
